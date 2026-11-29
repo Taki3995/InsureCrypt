@@ -1,4 +1,5 @@
 # Pruebas de fallos de seguridad como contraseñas incorrectas, firmas alteradas, etc
+# LA BASE DE ESTAS PRUEBAS SE BASÓ EN UNA PRIMERA GENERACIÓN DE LA IA
 import base64
 import json
 import os
@@ -329,13 +330,13 @@ def test_ataque_sustitucion_paquete_entre_clientes(monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda _: next(entradas))
     main.contratar_poliza("10000001A", "MismaClaveCompartida!", priv_key)
 
-    # cambia el titular_dni de fuera. lo guardo con hmac valido (como si tuviera tb esa clave)
+    # cambia el titular_id de fuera x el del cliente B. lo guardo con hmac valido (como si tuviera tb esa clave)
     # pa ver q la capa del aad lo para ella sola
     polizas = main._cargar_polizas()
-    polizas[0]["titular_dni"] = "20000002B"
+    polizas[0]["titular_id"] = secure_storage.seudonimo_dni("20000002B")
     main._guardar_polizas(polizas)
 
-    # al consultar como el cliente B el aad (id_poliza|titular_dni) ya no cuadra y falla el tag
+    # al consultar como el cliente B el aad (id_poliza|titular_id) ya no cuadra y falla el tag
     main.consultar_polizas("20000002B", "MismaClaveCompartida!", pub_key)
     salida = capsys.readouterr().out
     assert "RECHAZADA: Error de autenticidad" in salida
@@ -358,7 +359,7 @@ def test_cliente_modifica_su_poliza_y_recifra(monkeypatch, capsys):
     polizas = main._cargar_polizas()
     registro = polizas[0]
     clave = crypto_utils.derivar_clave_simetrica(password, base64.b64decode(registro["salt_kdf"]))
-    aad = f"{registro['id_poliza']}|{dni}".encode("utf-8")
+    aad = f"{registro['id_poliza']}|{registro['titular_id']}".encode("utf-8")
     contenido = crypto_utils.descifrar_poliza(registro, clave, aad)
 
     contenido["datos"]["capital_asegurado"] = 9999999.0
@@ -384,11 +385,12 @@ def test_titular_firmado_distinto_del_registro(capsys):
 
     sal = os.urandom(16)
     clave = crypto_utils.derivar_clave_simetrica("ClienteValido2026!", sal)
+    titular_id = secure_storage.seudonimo_dni("19191919X")
     paquete = crypto_utils.cifrar_poliza(
-        {"datos": datos, "firma_aseguradora": firma_b64}, clave, b"POL-20|19191919X"
+        {"datos": datos, "firma_aseguradora": firma_b64}, clave, f"POL-20|{titular_id}".encode("utf-8")
     )
     main._guardar_polizas([{
-        "id_poliza": "POL-20", "titular_dni": "19191919X",
+        "id_poliza": "POL-20", "titular_id": titular_id,
         "salt_kdf": base64.b64encode(sal).decode("utf-8"), **paquete,
     }])
     capsys.readouterr()
@@ -440,7 +442,7 @@ def test_users_json_suplantacion_detectada_por_hmac():
     hash_atacante = auth._derivar_hash("ClaveDelAtacante2026!", sal_atacante)
 
     def suplantar(usuarios):
-        usuarios["60000006F"] = {
+        usuarios[secure_storage.seudonimo_dni("60000006F")] = {
             "salt": base64.b64encode(sal_atacante).decode("utf-8"),
             "hash": base64.b64encode(hash_atacante).decode("utf-8"),
         }
@@ -535,7 +537,7 @@ def test_aplicacion_se_detiene_si_users_json_manipulado(monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda _: next(menus))
     main.main()
 
-    _editar_sin_recalcular_hmac(auth.USERS_FILE, lambda usuarios: usuarios["50000005E"].update(hash="AAAA"))
+    _editar_sin_recalcular_hmac(auth.USERS_FILE, lambda usuarios: usuarios[secure_storage.seudonimo_dni("50000005E")].update(hash="AAAA"))
     capsys.readouterr()
 
     # 2a ejecucion: intento de login
@@ -575,11 +577,12 @@ def test_registros_con_estructura_corrupta_no_rompen_la_consulta(capsys):
     """ registros sin campos o con tipos raros se rechazan uno a uno sin cortar la app """
     _, pub_key = key_manager.cargar_o_generar_claves("MasterPass2026!")
     dni = "20202020Y"
+    titular_id = secure_storage.seudonimo_dni(dni)
     main._guardar_polizas([
         "esto no es un registro",
-        {"titular_dni": dni},
-        {"titular_dni": dni, "id_poliza": "POL-21", "salt_kdf": 5, "nonce": "AAAA", "ciphertext": "AAAA"},
-        {"titular_dni": dni, "id_poliza": "POL-22"},
+        {"titular_id": titular_id},
+        {"titular_id": titular_id, "id_poliza": "POL-21", "salt_kdf": 5, "nonce": "AAAA", "ciphertext": "AAAA"},
+        {"titular_id": titular_id, "id_poliza": "POL-22"},
     ])
     capsys.readouterr()
 
