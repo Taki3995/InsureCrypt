@@ -11,4 +11,4 @@ __pycache__/
 keys/*.pem
 keys/*.enc
 keys/*.salt
-data/*.json
+data/*.json"CAMBIOS.md" 
