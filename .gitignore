@@ -12,3 +12,7 @@ keys/*.pem
 keys/*.enc
 keys/*.salt
 data/*.json
+
+# Apuntes personales para estudiar el codigo (no se entregan)
+CAMBIOS.md
+ 

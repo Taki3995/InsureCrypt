@@ -2,7 +2,7 @@
 
 Aplicación de consola para la gestión segura de pólizas de seguros (práctica final de Criptografía y Seguridad Informática, UC3M). Los clientes se registran, contratan pólizas y las consultan.
 
-Este fichero explica solo cómo instalar y ejecutar el proyecto. La estructura, las decisiones de diseño, las pruebas y las limitaciones están en [CAMBIOS.md](CAMBIOS.md).
+Este fichero explica solo cómo instalar y ejecutar el proyecto. La estructura, las decisiones de diseño y las pruebas se explican en la memoria de la práctica.
 
 ## Dependencias
 
