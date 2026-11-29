@@ -2,7 +2,7 @@
 
 Resumen de los cambios de seguridad y calidad hechos al proyecto, ordenados por pasos. En cada punto se indica el problema, qué se cambió (fichero y función) y por qué.
 
-**Estado:** 69 de 69 pruebas pasan (44 funciones) en el contenedor Docker (al empezar había 17) y `ruff check` no da avisos.
+**Estado:** 71 de 71 pruebas pasan (46 funciones) en el contenedor Docker (al empezar había 17) y `ruff check` no da avisos.
 **Aviso:** los formatos de `keys/` y `data/` han cambiado; las carpetas creadas antes de estos cambios hay que borrarlas.
 
 | Paso | Tema | Secciones del enunciado |
@@ -15,6 +15,103 @@ Resumen de los cambios de seguridad y calidad hechos al proyecto, ordenados por 
 | 7 | Certificado X.509 de la aseguradora e ID de póliza de 64 bits | 4. Firma digital, 5. Claves, Otras consideraciones |
 | 8 | Correcciones tras una revisión independiente | Calidad del software, Otras consideraciones |
 | 9 | Recorte de las pruebas y revisión final | Calidad del software |
+| 10 | El DNI ya no se guarda en claro (seudónimos) | 1. Registro y autenticación, 5. Claves |
+| 11 | Reorganización de la documentación | Calidad del software |
+
+---
+
+## Estructura del proyecto
+
+| Fichero | Responsabilidad |
+|---|---|
+| `src/main.py` | Orquestador e interfaz de consola: menús, contratación y consulta de pólizas. |
+| `src/auth.py` | Registro y autenticación de clientes, política de contraseñas. |
+| `src/crypto_utils.py` | Primitivas: PBKDF2, cifrado/descifrado AES-256-GCM, firma/verificación ECDSA. |
+| `src/key_manager.py` | Generación, almacenamiento protegido y carga del par de claves ECDSA y de la clave de integridad. |
+| `src/secure_storage.py` | Lectura/escritura de los ficheros JSON con verificación HMAC-SHA256, y seudónimos de los DNI. |
+| `tests/` | Pruebas positivas (`test_positive.py`) y negativas (`test_negative.py`). |
+
+Ficheros que genera la aplicación (excluidos del repositorio en `.gitignore`):
+- `keys/private_key.enc`: clave privada ECDSA cifrada (permisos 600).
+- `keys/certificate.pem`: certificado X.509 autofirmado de la aseguradora (contiene la clave pública ECDSA).
+- `keys/integrity.salt`: sal para derivar la clave HMAC (no es secreta).
+- `data/users.json`: clientes registrados (sal + hash de cada contraseña, bajo el seudónimo de su DNI), protegido con HMAC.
+- `data/policies.json`: pólizas cifradas (el titular se identifica con el seudónimo de su DNI), protegido con HMAC.
+
+En disco no hay ningún DNI en claro: solo aparece dentro de cada póliza, cifrado.
+
+---
+
+## Checklist de requisitos del enunciado
+
+**1. Registro y autenticación de usuarios** (`auth.py`)
+- Contraseñas almacenadas con PBKDF2-HMAC-SHA256 (600.000 iteraciones, recomendación de OWASP), sal aleatoria de 16 bytes por usuario (`os.urandom`) y comparación en tiempo constante (`hmac.compare_digest`).
+- Política de contraseñas: entre 12 y 128 caracteres (OWASP ASVS V2.1.1/V2.1.2), sin contener el DNI, sin reglas de composición. Las contraseñas no se recortan.
+- Contra la enumeración de usuarios: mismo mensaje de fallo si el DNI no existe o la contraseña es incorrecta, y en ambos casos se calcula PBKDF2 para que la respuesta tarde lo mismo.
+- El DNI no se guarda en claro: cada cliente se almacena bajo un seudónimo, `HMAC-SHA256(subclave, DNI)`. El mismo DNI da siempre el mismo seudónimo, así que se puede buscar, pero sin la clave no se puede recuperar.
+- Mejora opcional no implementada: segundo factor (algo que tenemos / algo que somos).
+
+**2. Cifrado y descifrado** (`crypto_utils.py`, `main.py`)
+- AES-256-GCM (cifrado autenticado) para cada póliza, con nonce aleatorio de 96 bits por cifrado. La clave de cada póliza se deriva de la contraseña del cliente con una sal propia, así que no se reutilizan ni claves ni nonces.
+- Los metadatos en claro del registro (`id_poliza|titular_id`) se autentican como AAD. `titular_id` es el seudónimo del DNI; el DNI real solo va dentro del texto cifrado.
+- Los logs muestran algoritmo, longitudes de clave, nonce y tag, y tamaño del AAD; nunca claves ni contraseñas.
+
+**3. Autenticación de mensajes (MAC)** (`secure_storage.py`)
+- Cada póliza: tag GCM de 128 bits (incluye el AAD).
+- Ficheros `users.json` y `policies.json`: HMAC-SHA256 con clave de 256 bits, que también cubre el nombre del fichero. Detecta modificación, borrado, duplicación (repetición) e intercambio de registros. Si un HMAC falla, la aplicación se detiene.
+
+**4. Firma digital** (`crypto_utils.py`, `main.py`)
+- ECDSA sobre la curva P-256 (SECP256R1) con SHA-256. La aseguradora firma cada póliza al contratarla. Se firma y después se cifra, así que la firma queda dentro del texto cifrado.
+- La verificación es automática al consultar: una firma inválida o alterada hace que se rechace la póliza.
+- La clave pública se distribuye en un certificado X.509 autofirmado (`CN=InsureCrypt Aseguradora`, ECDSA-SHA256, 5 años, uso de clave "firma digital" y "no repudio"). Al arrancar se verifica su autofirma, su identidad, su validez y que corresponda a la clave privada. El log muestra su huella SHA-256.
+
+**5. Generación y almacenamiento de claves** (`key_manager.py`)
+- Clave de cada póliza (AES-256): derivada en memoria de la contraseña del cliente, nunca almacenada.
+- Clave privada ECDSA: generada con el CSPRNG de OpenSSL. Se guarda cifrada con AES-256-GCM, con una clave PBKDF2-SHA256 de 600.000 iteraciones derivada de la contraseña maestra, y con permisos 600. Al cargarla se comprueba que el certificado corresponde a la clave privada, y nunca se sobrescribe un par existente (si falta el certificado, se reemite con la misma clave).
+- Clave HMAC (256 bits): derivada en memoria de la contraseña maestra con su propia sal, nunca almacenada.
+- Subclave de seudónimos (256 bits): derivada en memoria de la clave HMAC con HKDF-SHA256 y una etiqueta propia, para no usar la misma clave con dos fines. Tampoco se almacena.
+
+**Otras consideraciones**
+- Toda la aleatoriedad (sales, nonces, claves, IDs de póliza) procede de fuentes criptográficamente seguras (`os.urandom`, `secrets` o el CSPRNG de OpenSSL).
+- Los fallos de tag, firma o HMAC detienen el procesamiento de los datos afectados. Ctrl+C sale de forma limpia.
+- Validación de entradas: DNI/ID alfanumérico (máximo 20), detalle de 1 a 200 caracteres y capital finito, positivo y de 100 millones como máximo.
+
+---
+
+## Resumen de las mejoras
+
+Resumen de lo que se cambió respecto a la primera versión. El detalle y los motivos están en los pasos siguientes.
+
+**1. Registro y autenticación de usuarios**
+- Antes, el login delataba si un DNI estaba registrado (mensaje distinto y respuesta inmediata, 0,1 ms frente a 123 ms). Ahora hay un único mensaje de fallo y un PBKDF2 de relleno, así que los dos casos tardan lo mismo.
+- La política de contraseñas pasó de "mínimo 8" en la interfaz a 12–128 caracteres sin el DNI, comprobada en `auth.py`.
+- Se eliminó `.strip()`, que modificaba en silencio las contraseñas con espacios.
+- El DNI estaba en claro en `users.json` y `policies.json`. Ahora se guarda su seudónimo (HMAC-SHA256 con una subclave derivada de la contraseña maestra).
+
+**2. Cifrado y descifrado**
+- `id_poliza` y el identificador del titular (`titular_id`), que se guardan en claro, se autentican ahora como AAD de AES-GCM: moverlos o cambiarlos invalida el tag.
+
+**3. Autenticación de mensajes (MAC)**
+- Nuevo `secure_storage.py`: HMAC-SHA256 sobre `users.json` y `policies.json`. Antes se podía suplantar a un cliente editando `users.json`, o borrar y duplicar pólizas sin que se notara.
+- Además, se rechaza cualquier `id_poliza` repetido (ataque de repetición).
+
+**4. Firma digital**
+- La firma se guarda dentro del texto cifrado (firmar y después cifrar). Antes estaba en claro y permitía confirmar contenidos adivinados.
+- Al cargar las claves se comprueba que la clave pública corresponde a la privada.
+- `public_key.pem` se sustituyó por un certificado X.509 autofirmado que vincula la clave pública con la identidad de la aseguradora. Se rechaza si está manipulado, caducado, emitido a otra identidad o con otra clave.
+
+**5. Generación y almacenamiento de claves**
+- La clave privada estaba protegida con PBKDF2 de solo 2048 iteraciones (PEM con `BestAvailableEncryption`). Ahora se cifra con AES-256-GCM, con PBKDF2 de 600.000 iteraciones y permisos 600.
+- Ya no se sobrescribe la clave privada si falta la pública. La contraseña maestra exige un mínimo de 12 caracteres y se confirma en el primer arranque.
+- La clave HMAC se deriva de la contraseña maestra y nunca se almacena.
+
+**Calidad del software**
+- Rutas relativas a la raíz del proyecto, salida limpia con Ctrl+C, PBKDF2 en un único sitio y logs corregidos (ya no dicen "os.urandom", ni "NIST/OWASP", ni "claves eliminadas de memoria").
+- `requirements.txt` sin dependencias que no se usan (`bcrypt`, `ipykernel`).
+- El ID de póliza pasó de 32 a 64 bits aleatorios (`secrets.token_hex(8)`), para que no haya colisiones.
+- Validación de entradas: el capital debe ser un número finito y positivo (antes aceptaba `nan` e `inf`), con límites de tamaño en el detalle y de formato en el DNI.
+- Los ficheros mal formados (clave privada, datos o registros de póliza) se rechazan con un error controlado, sin trazas.
+- De 17 a 71 pruebas (46 funciones), y `ruff` sin avisos.
 
 ---
 
@@ -154,6 +251,58 @@ Un revisor que no había participado en los cambios leyó todo el código y los 
 
 ---
 
+## Paso 10 — El DNI ya no se guarda en claro (seudónimos)
+
+- **DNI en claro en disco.** El DNI es un dato personal y estaba en claro en dos sitios: como clave de cada cliente en `users.json` y en el campo `titular_dni` de cada registro de `policies.json`. Quien leyera esos ficheros sabía qué personas son clientes y cuántas pólizas tiene cada una.
+- **Por qué no se cifra sin más.** La aplicación busca por DNI (al iniciar sesión, para encontrar la sal del cliente, y al consultar, para encontrar sus pólizas). Con AES-GCM el nonce es aleatorio, así que el mismo DNI daría un resultado distinto cada vez y no se podría buscar. Tampoco vale un hash normal (SHA-256 del DNI): solo hay unos 100 millones de DNI posibles (8 cifras; la letra se calcula a partir de ellas), y se probarían todos en segundos.
+  → Se guarda un **seudónimo**: `HMAC-SHA256(subclave, DNI)`, en hexadecimal (64 caracteres) (`secure_storage.seudonimo_dni`). El mismo DNI da siempre el mismo seudónimo, así que la búsqueda sigue funcionando, pero sin la clave no se puede calcular y, por tanto, no se pueden probar los DNI posibles.
+- **Clave del seudónimo.** Es una subclave de 256 bits que se obtiene de la clave de integridad (la que se deriva de la contraseña maestra, paso 4) con **HKDF-SHA256** y la etiqueta `InsureCrypt|seudonimo-dni`. Así no se usa la misma clave para dos fines (HMAC de ficheros y seudónimos), y no hace falta ningún fichero nuevo: solo existe en memoria. Además, si alguien sustituye `keys/integrity.salt`, el fallo sigue siendo visible (HMAC de los ficheros inválido).
+- **`users.json`** (`auth.registrar_usuario`, `auth.autenticar_usuario`). Cada cliente se guarda y se busca por su seudónimo. El log del registro indica que el DNI se almacena como seudónimo.
+- **`policies.json`** (`main.contratar_poliza`, `main.consultar_polizas`, `main._aad_registro`). El campo `titular_dni` pasa a llamarse `titular_id` y contiene el seudónimo. El AAD de AES-GCM es ahora `id_poliza|titular_id`, así que mover una póliza a otro cliente sigue invalidando el tag. El DNI real sigue dentro de los datos cifrados y firmados, y se sigue comprobando que coincide con el del cliente que consulta.
+- **Lo que no cambia.** La política de contraseñas, el mensaje único de fallo de login, el PBKDF2 de relleno, el HMAC de los ficheros y la firma. Los mensajes de la consola siguen mostrando el DNI, porque es la pantalla de quien usa la aplicación y no se guardan.
+
+*Límites:* el seudónimo oculta el DNI, pero dos pólizas del mismo cliente comparten seudónimo, así que se sigue viendo cuántas pólizas tiene cada cliente (sin saber quién es). Quien conozca la contraseña maestra puede comprobar si un DNI concreto es cliente.
+
+**Aviso:** el formato de `data/` cambia. Las carpetas `data/` creadas antes de este paso hay que borrarlas (`keys/` sigue valiendo).
+
+**Pruebas:** dos positivas nuevas: el DNI no aparece en claro en ningún fichero y el login y la consulta siguen funcionando; el seudónimo es determinista, distinto para cada DNI y para cada clave, y no coincide con un HMAC hecho con la clave de integridad. Se adaptaron 8 pruebas que miraban los ficheros directamente (suplantación en `users.json`, traslado de una póliza a otro cliente, titular firmado distinto, registros corruptos…): comprueban lo mismo que antes, pero con el seudónimo. Quedan **46 funciones y 71 ejecuciones** (14 positivas y 57 negativas). Se rompió a propósito cada parte (guardar el DNI en claro en `users.json`, guardarlo en `policies.json`, usar la clave de integridad sin HKDF, usar una clave fija) y cada vez falló al menos un test.
+
+---
+
+## Paso 11 — Reorganización de la documentación
+
+- **README solo con lo necesario para ejecutar.** `README.md` se reduce a dependencias, instalación (Docker con Dev Containers, Docker desde PowerShell y entorno virtual), uso y cómo lanzar las pruebas, igual que el apartado 7 de la memoria.
+- **Explicaciones en este fichero.** La estructura del proyecto, el checklist de requisitos, el resumen de mejoras y el detalle de las pruebas, que antes estaban en el README, pasan a `CAMBIOS.md` sin cambios de contenido.
+
+---
+
+## Pruebas (estado actual)
+
+Se ejecutan con `pytest -v`.
+
+Hay 71 pruebas en 46 funciones: 14 positivas y 57 negativas (32 funciones negativas, 10 de ellas con varios casos). Cada prueba incluye un docstring que explica qué demuestra.
+
+**Positivas** (`tests/test_positive.py`)
+- Claves: generación y carga del par ECDSA con la privada cifrada (AES-256-GCM, 600.000 iteraciones); campos del certificado X.509 (sujeto, ECDSA-SHA256, P-256, uso de clave, 5 años); reemisión del certificado si falta; permisos 600 (solo en Linux); derivación de la clave de integridad.
+- Autenticación: registro y login correctos (sal de 16 bytes, sin la contraseña en claro); contraseña con espacios respetada en la aplicación real.
+- Cifrado: cifrado y descifrado AES-256-GCM; nonces de 96 bits distintos en cada cifrado; la firma se guarda dentro del texto cifrado.
+- Firma: firma y verificación ECDSA; serialización determinista (el orden de las claves no invalida la firma).
+- Integridad: guardado y verificación con HMAC; derivación de la clave HMAC.
+- Flujo completo: contratar y consultar una póliza desde `main.py`; dos pólizas tienen ID de 64 bits, sal y nonce distintos.
+- Seudónimos: el DNI no aparece en claro en `users.json` ni en `policies.json`, y aun así el login y la consulta funcionan; el seudónimo es determinista, cambia con el DNI y con la clave, y usa una subclave distinta de la del HMAC de ficheros.
+- Otras: dos clientes con la misma contraseña tienen sal y hash distintos; las rutas de datos apuntan a la raíz del proyecto aunque se lance desde otra carpeta.
+
+**Negativas** (`tests/test_negative.py`)
+- Credenciales: contraseña maestra incorrecta (también desde la aplicación); contraseña de cliente incorrecta y usuario inexistente, con el mismo mensaje; PBKDF2 ejecutado aunque el usuario no exista; contraseñas débiles (corta, larga, con el DNI); DNI vacío o con formato no válido; usuario duplicado.
+- Cifrado: texto cifrado, tag o nonce alterados, o texto cifrado truncado; clave incorrecta; traslado de una póliza a otro cliente (AAD).
+- Firma: firma alterada; firma mal formada; datos modificados tras firmar; cliente que modifica su póliza y la vuelve a cifrar; titular firmado distinto del registro.
+- Claves: `private_key.enc` manipulado, mal formado o con iteraciones rebajadas; certificado de otra clave, manipulado, caducado, aún no válido o de otra identidad; no se sobrescribe el par si falta la privada; contraseña maestra débil; confirmación de la contraseña maestra que no coincide.
+- Integridad y repetición: suplantación en `users.json`; registro de póliza duplicado (repetición) o borrado; copia repetida rechazada aunque el HMAC sea válido; intercambio de ficheros; etiqueta HMAC alterada o fichero sin HMAC; `integrity.salt` sustituida; la aplicación se detiene si `users.json` está manipulado.
+- Entradas: capital no válido (`nan`, `inf`, negativo, no numérico, desmesurado); tipo de seguro inválido; detalle vacío o demasiado largo.
+- Robustez: salida limpia si se cierra la entrada; registros de póliza con estructura corrupta; fichero con Unicode no válido; un cliente no ve las pólizas de otro.
+
+---
+
 ## Cómo se ha verificado
 
 - **Pruebas** en el contenedor Docker del proyecto (Python 3.11, cryptography 42.0.5) después de cada paso.
@@ -165,6 +314,7 @@ Un revisor que no había participado en los cambios leyó todo el código y los 
 - **Rollback:** restaurar una copia antigua completa de los ficheros, con su HMAC válido, no se detecta.
 - **Borrado del fichero entero:** se trata como si estuviera vacío.
 - **El registro** revela si un DNI ya existe ("ya registrado"); es inevitable sin un canal externo.
+- **Seudónimos:** ocultan el DNI, pero no que varias pólizas son del mismo cliente; y el DNI sigue saliendo en los mensajes de la consola (no se guardan).
 - **Lista de contraseñas filtradas:** no se comprueba (NIST lo recomienda).
 - **Borrado de claves de la memoria:** Python no lo garantiza.
 - **Certificado autofirmado:** no lo respalda ninguna autoridad de certificación; la confianza depende de conocer su huella.

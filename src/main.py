@@ -16,7 +16,7 @@ from crypto_utils import (
     verificar_firma_poliza,
 )
 from key_manager import cargar_o_generar_clave_integridad, cargar_o_generar_claves, existe_clave_privada
-from secure_storage import IntegridadError, cargar_json, establecer_clave_integridad, guardar_json
+from secure_storage import IntegridadError, cargar_json, establecer_clave_integridad, guardar_json, seudonimo_dni
 
 # rutas desde la raiz del proyecto, asi da igual desde q carpeta se lance la app
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -35,12 +35,12 @@ def _guardar_polizas(polizas: list) -> None:
     guardar_json(POLICIES_FILE, polizas)
 
 
-def _aad_registro(id_poliza: str, titular_dni: str) -> bytes:
+def _aad_registro(id_poliza: str, titular_id: str) -> bytes:
     """
     aad de aes-gcm: ata el ciphertext a los datos q van en claro en el registro
-    si alguien cambia el id_poliza o el titular_dni en policies.json el tag deja de valer
+    si alguien cambia el id_poliza o el titular_id en policies.json el tag deja de valer
     """
-    return f"{id_poliza}|{titular_dni}".encode("utf-8")
+    return f"{id_poliza}|{titular_id}".encode("utf-8")
 
 
 def contratar_poliza(dni_cliente: str, password_cliente: str, private_key) -> None:
@@ -91,12 +91,14 @@ def contratar_poliza(dni_cliente: str, password_cliente: str, private_key) -> No
 
     # 3. cifrado autenticado (aes-256-gcm) de datos + firma (1o firmo y luego cifro, asi la firma no va en claro)
     #    y lo q va en claro en el registro se mete como aad
+    #    fuera del cifrado no va el dni sino su seudonimo, el dni de verdad solo esta dentro (cifrado y firmado)
+    titular_id = seudonimo_dni(dni_cliente)
     contenido = {"datos": datos_poliza, "firma_aseguradora": firma_b64}
-    paquete_cifrado = cifrar_poliza(contenido, clave_simetrica, _aad_registro(id_poliza, dni_cliente))
+    paquete_cifrado = cifrar_poliza(contenido, clave_simetrica, _aad_registro(id_poliza, titular_id))
 
     registro_almacenado = {
         "id_poliza": id_poliza,
-        "titular_dni": dni_cliente,
+        "titular_id": titular_id,
         "salt_kdf": base64.b64encode(salt_kdf).decode("utf-8"),
         "nonce": paquete_cifrado["nonce"],
         "ciphertext": paquete_cifrado["ciphertext"],
@@ -112,7 +114,9 @@ def consultar_polizas(dni_cliente: str, password_cliente: str, public_key) -> No
     """Descifra (AES-GCM) y verifica la firma digital (ECDSA) de las pólizas del cliente."""
     print(f"\n--- PÓLIZAS DEL CLIENTE ({dni_cliente}) ---")
     polizas = _cargar_polizas()
-    mis_polizas = [p for p in polizas if isinstance(p, dict) and p.get("titular_dni") == dni_cliente]
+    # las polizas del cliente se buscan x el seudonimo de su dni, q es lo q hay en el registro
+    titular_id = seudonimo_dni(dni_cliente)
+    mis_polizas = [p for p in polizas if isinstance(p, dict) and p.get("titular_id") == titular_id]
 
     if not mis_polizas:
         print("No tiene pólizas contratadas actualmente.")
@@ -142,7 +146,7 @@ def consultar_polizas(dni_cliente: str, password_cliente: str, public_key) -> No
             contenido = descifrar_poliza(
                 {"nonce": registro["nonce"], "ciphertext": registro["ciphertext"]},
                 clave_simetrica,
-                _aad_registro(id_poliza, registro["titular_dni"]),
+                _aad_registro(id_poliza, titular_id),
             )
             datos_poliza = contenido["datos"]
 
@@ -154,7 +158,7 @@ def consultar_polizas(dni_cliente: str, password_cliente: str, public_key) -> No
                 print(f"[ALERTA SEGURIDAD] Póliza {id_poliza} RECHAZADA: Firma digital inválida.")
                 continue
 
-            # defensa en profundidad: el aad ya ata el titular, pero miro tb el titular y el id q van firmados
+            # defensa en profundidad: el aad ya ata el titular, pero miro tb el titular (dni real) y el id q van firmados
             if datos_poliza.get("titular_dni") != dni_cliente or datos_poliza.get("id_poliza") != id_poliza:
                 print(f"[ALERTA SEGURIDAD] Póliza {id_poliza} RECHAZADA: El titular o el ID firmados no coinciden con el registro.")
                 continue

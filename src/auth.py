@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from crypto_utils import PBKDF2_ITERATIONS, derivar_clave_simetrica
-from secure_storage import cargar_json, guardar_json
+from secure_storage import cargar_json, guardar_json, seudonimo_dni
 
 # rutas desde la raiz del proyecto, asi da igual desde q carpeta se lance la app
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
@@ -52,6 +52,7 @@ def validar_politica_password(dni: str, password: str) -> None:
 def registrar_usuario(dni: str, password: str) -> bool:
     """
     Registra un nuevo cliente/usuario. Genera salt de 16 bytes con os.urandom y almacena salt + hash en Base64.
+    en users.json no va el dni en claro, la entrada se guarda bajo su seudonimo (hmac-sha256 del dni)
     """
     if not dni:
         raise ValueError("El DNI/ID de cliente no puede estar vacío.")
@@ -60,14 +61,15 @@ def registrar_usuario(dni: str, password: str) -> bool:
     validar_politica_password(dni, password)
 
     usuarios = _cargar_usuarios()
-    if dni in usuarios:
+    id_usuario = seudonimo_dni(dni)
+    if id_usuario in usuarios:
         raise ValueError(f"El usuario con DNI/ID '{dni}' ya se encuentra registrado.")
 
     # Generación de salt criptográficamente segura (os.urandom)
     salt = os.urandom(SALT_SIZE)
     password_hash = _derivar_hash(password, salt)
 
-    usuarios[dni] = {
+    usuarios[id_usuario] = {
         "salt": base64.b64encode(salt).decode("utf-8"),
         "hash": base64.b64encode(password_hash).decode("utf-8"),
     }
@@ -75,6 +77,7 @@ def registrar_usuario(dni: str, password: str) -> bool:
     _guardar_usuarios(usuarios)
     print(f"[LOG SEGURIDAD] Usuario '{dni}' registrado con éxito.")
     print(f"[LOG SEGURIDAD] Mecanismo: PBKDF2HMAC-SHA256 | Sal: 16 bytes | Iteraciones: {PBKDF2_ITERATIONS}.")
+    print("[LOG SEGURIDAD] DNI/ID almacenado como seudónimo: HMAC-SHA256 | Clave: 256 bits.")
     return True
 
 
@@ -85,7 +88,8 @@ def autenticar_usuario(dni: str, password: str) -> bool:
     si el usuario no existe o si la contraseña esta mal, y en los 2 casos se hace el pbkdf2 asi tarda lo mismo
     """
     usuarios = _cargar_usuarios()
-    datos_user = usuarios.get(dni)
+    # se busca x el seudonimo, q es lo q hay guardado
+    datos_user = usuarios.get(seudonimo_dni(dni))
 
     if datos_user is None:
         # el usuario no existe: hago el pbkdf2 igual con una sal de relleno y lo tiro, solo pa q tarde lo mismo

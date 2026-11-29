@@ -1,12 +1,16 @@
 # guardar/cargar los json con integridad: cada fichero va junto con un hmac-sha256 de lo q tiene dentro
+# y los seudonimos de los dnis, pa q en disco no haya ningun dni en claro
 
 import base64
 import json
 from pathlib import Path
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, hmac
+from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 
 HMAC_KEY_SIZE_BYTES = 32  # hmac-sha256 con clave de 256 bits
+# etiqueta pa sacar de la clave de integridad una subclave q solo se usa pa los seudonimos de dni (hkdf)
+ETIQUETA_SEUDONIMO_DNI = b"InsureCrypt|seudonimo-dni"
 
 # clave de integridad de la sesion, sale de la maestra al arrancar y solo esta en memoria
 _clave_integridad: bytes | None = None
@@ -22,6 +26,23 @@ def establecer_clave_integridad(clave: bytes) -> None:
     if len(clave) != HMAC_KEY_SIZE_BYTES:
         raise ValueError("La clave de integridad debe tener 256 bits.")
     _clave_integridad = clave
+
+
+def seudonimo_dni(dni: str) -> str:
+    """
+    seudonimo con el q se guarda un dni en disco: hmac-sha256(subclave, dni) en hex (64 caracteres)
+    el mismo dni da siempre lo mismo, asi se puede buscar, pero sin la clave no se puede sacar el dni ni
+    probando todos los dnis posibles (son pocos, con un hash normal se sacarian en nada)
+    la subclave sale de la clave de integridad con hkdf y una etiqueta propia, pa no usar la misma clave pa 2 cosas
+    """
+    if _clave_integridad is None:
+        raise RuntimeError("Clave de integridad no establecida: no se pueden calcular seudónimos.")
+    subclave = HKDFExpand(
+        algorithm=hashes.SHA256(), length=HMAC_KEY_SIZE_BYTES, info=ETIQUETA_SEUDONIMO_DNI
+    ).derive(_clave_integridad)
+    h = hmac.HMAC(subclave, hashes.SHA256())
+    h.update(dni.encode("utf-8"))
+    return h.finalize().hex()
 
 
 def _nuevo_hmac(ruta: Path, datos) -> hmac.HMAC:

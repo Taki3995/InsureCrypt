@@ -1,3 +1,4 @@
+# LA BASE DE ESTAS PRUEBAS SE BASÓ EN UNA PRIMERA GENERACIÓN DE LA IA
 import base64
 import json
 import os
@@ -55,12 +56,14 @@ def test_registro_y_autenticacion_exitosa():
     auth.registrar_usuario("87654321B", password)
 
     # en users.json no puede estar la contraseña en claro y la sal mide 16 bytes
+    # cada cliente va guardado bajo el seudonimo de su dni, no bajo el dni
     usuarios = json.loads(auth.USERS_FILE.read_text(encoding="utf-8"))["datos"]
-    assert dni in usuarios
+    id_1, id_2 = secure_storage.seudonimo_dni(dni), secure_storage.seudonimo_dni("87654321B")
+    assert set(usuarios) == {id_1, id_2}
     assert password not in json.dumps(usuarios)
-    assert len(base64.b64decode(usuarios[dni]["salt"])) == 16
-    assert usuarios[dni]["salt"] != usuarios["87654321B"]["salt"]
-    assert usuarios[dni]["hash"] != usuarios["87654321B"]["hash"]
+    assert len(base64.b64decode(usuarios[id_1]["salt"])) == 16
+    assert usuarios[id_1]["salt"] != usuarios[id_2]["salt"]
+    assert usuarios[id_1]["hash"] != usuarios[id_2]["hash"]
 
     assert auth.autenticar_usuario(dni, password) is True
 
@@ -161,10 +164,10 @@ def test_firma_almacenada_dentro_del_cifrado(monkeypatch):
     main.contratar_poliza(dni, password, priv_key)
 
     registro = json.loads(main.POLICIES_FILE.read_text(encoding="utf-8"))["datos"][0]
-    assert set(registro) == {"id_poliza", "titular_dni", "salt_kdf", "nonce", "ciphertext"}
+    assert set(registro) == {"id_poliza", "titular_id", "salt_kdf", "nonce", "ciphertext"}
 
     clave = crypto_utils.derivar_clave_simetrica(password, base64.b64decode(registro["salt_kdf"]))
-    aad = f"{registro['id_poliza']}|{dni}".encode("utf-8")
+    aad = f"{registro['id_poliza']}|{registro['titular_id']}".encode("utf-8")
     contenido = crypto_utils.descifrar_poliza(registro, clave, aad)
     assert set(contenido) == {"datos", "firma_aseguradora"}
     assert crypto_utils.verificar_firma_poliza(contenido["datos"], contenido["firma_aseguradora"], pub_key)
@@ -190,6 +193,49 @@ def test_hmac_ficheros_y_derivacion_de_su_clave():
     assert clave_1 == clave_2
     assert clave_1 != clave_otra
     assert len(key_manager.INTEGRITY_SALT_PATH.read_bytes()) == 16
+
+
+def test_dni_no_se_guarda_en_claro(monkeypatch, capsys):
+    """
+    despues de registrar un cliente y contratar una poliza, su dni no sale en claro ni en users.json ni en
+    policies.json: en los 2 va su seudonimo (hmac-sha256, 64 hex). y aun asi el login y la consulta funcionan
+    """
+    priv_key, pub_key = key_manager.cargar_o_generar_claves("MasterPass2026!")
+    dni, password = "26262626E", "ClienteValido2026!"
+    auth.registrar_usuario(dni, password)
+    entradas = iter(["2", "Coche 3333-CCC", "8000"])
+    monkeypatch.setattr("builtins.input", lambda _: next(entradas))
+    main.contratar_poliza(dni, password, priv_key)
+
+    seudonimo = secure_storage.seudonimo_dni(dni)
+    assert re.fullmatch(r"[0-9a-f]{64}", seudonimo)
+    for fichero in (auth.USERS_FILE, main.POLICIES_FILE):
+        texto = fichero.read_text(encoding="utf-8")
+        assert dni not in texto
+        assert seudonimo in texto
+
+    capsys.readouterr()
+    assert auth.autenticar_usuario(dni, password) is True
+    main.consultar_polizas(dni, password, pub_key)
+    assert "Coche 3333-CCC" in capsys.readouterr().out
+
+
+def test_seudonimo_dni_determinista_y_ligado_a_la_clave(monkeypatch):
+    """
+    el mismo dni da siempre el mismo seudonimo (si no no se podria buscar), dnis distintos dan seudonimos distintos,
+    con otra clave sale otro (sin la clave no se puede calcular) y no es la misma clave q la del hmac de los ficheros
+    """
+    seudonimo = secure_storage.seudonimo_dni("27272727F")
+    assert secure_storage.seudonimo_dni("27272727F") == seudonimo
+    assert secure_storage.seudonimo_dni("27272727G") != seudonimo
+
+    # un hmac hecho directamente con la clave de integridad no coincide: el seudonimo usa una subclave propia
+    directo = secure_storage.hmac.HMAC(secure_storage._clave_integridad, secure_storage.hashes.SHA256())
+    directo.update(b"27272727F")
+    assert directo.finalize().hex() != seudonimo
+
+    monkeypatch.setattr(secure_storage, "_clave_integridad", os.urandom(32))
+    assert secure_storage.seudonimo_dni("27272727F") != seudonimo
 
 
 def test_certificado_x509_autofirmado():
